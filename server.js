@@ -1,3 +1,4 @@
+const pool = require('./db');
 const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
@@ -13,18 +14,33 @@ const JWT_SECRET = process.env.JWT_SECRET || 'speakapp-secret-2024';
 const CLIENT_DIST = path.join(__dirname, 'client', 'dist');
 
 // ─── Database (in-memory) ────────────────────────────────────────────────────
-const users = new Map();
+//const users = new Map();
 const events = [];
 const rooms = new Map();
 
 async function seedAdmin() {
-  const hash = await bcrypt.hash('admin123', 10);
-  users.set('admin@speakapp.io', {
-    id: 1, email: 'admin@speakapp.io', password_hash: hash,
-    name: 'Admin', role: 'superadmin'
-  });
-  console.log('✅ Admin ready: admin@speakapp.io / admin123');
+  const email = 'admin@speakapp.io';
+  const password = 'admin123';
+
+  const existing = await pool.query(
+    'SELECT * FROM users WHERE email = $1',
+    [email]
+  );
+
+  if (existing.rows.length === 0) {
+    const hash = await bcrypt.hash(password, 10);
+
+    await pool.query(
+      'INSERT INTO users (email, password_hash, name, role) VALUES ($1, $2, $3, $4)',
+      [email, hash, 'Admin', 'superadmin']
+    );
+
+    console.log('✅ Admin created: admin@speakapp.io / admin123');
+  } else {
+    console.log('✅ Admin already exists');
+  }
 }
+
 
 // ─── Room helpers ────────────────────────────────────────────────────────────
 function makeCode() {
@@ -76,69 +92,142 @@ function authMiddleware(req) {
 }
 
 // ─── REST API ────────────────────────────────────────────────────────────────
-app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', rooms: rooms.size, users: users.size, uptime: Math.floor(process.uptime()) });
+app.get('/api/health', async (_req, res) => {
+  const result = await pool.query('SELECT COUNT(*) FROM users');
+  res.json({
+    status: 'ok',
+    rooms: rooms.size,
+    users: parseInt(result.rows[0].count),
+    uptime: Math.floor(process.uptime())
+  });
 });
+
 
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body;
-    if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+    if (!email || !password)
+      return res.status(400).json({ error: 'Email and password required' });
 
-    const user = users.get(email.toLowerCase().trim());
-    if (!user) return res.status(401).json({ error: 'Invalid email or password' });
+    const result = await pool.query(
+      'SELECT * FROM users WHERE email = $1',
+      [email.toLowerCase().trim()]
+    );
+
+    if (result.rows.length === 0)
+      return res.status(401).json({ error: 'Invalid email or password' });
+
+    const user = result.rows[0];
 
     const valid = await bcrypt.compare(password, user.password_hash);
-    if (!valid) return res.status(401).json({ error: 'Invalid email or password' });
+    if (!valid)
+      return res.status(401).json({ error: 'Invalid email or password' });
 
-    const token = jwt.sign({ userId: user.id, email: user.email, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
-    res.json({ token, user: { id: user.id, email: user.email, name: user.name, role: user.role } });
+    const token = jwt.sign(
+      { userId: user.id, email: user.email, role: user.role },
+      JWT_SECRET,
+      { expiresIn: '7d' }
+    );
+
+    res.json({
+      token,
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role
+      }
+    });
   } catch (err) {
     console.error('Login error:', err.message);
     res.status(500).json({ error: 'Login failed' });
   }
 });
 
+
 app.post('/api/auth/register', async (req, res) => {
   try {
     const { email, password, name } = req.body;
-    if (!email || !password || !name) return res.status(400).json({ error: 'All fields required' });
-    if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
 
-    const key = email.toLowerCase().trim();
-    if (users.has(key)) return res.status(409).json({ error: 'Email already registered' });
+    if (!email || !password || !name)
+      return res.status(400).json({ error: 'All fields required' });
+
+    if (password.length < 6)
+      return res.status(400).json({ error: 'Password must be at least 6 characters' });
+
+    const existing = await pool.query(
+      'SELECT id FROM users WHERE email = $1',
+      [email.toLowerCase().trim()]
+    );
+
+    if (existing.rows.length > 0)
+      return res.status(409).json({ error: 'Email already registered' });
 
     const hash = await bcrypt.hash(password, 10);
-    const user = { id: users.size + 1, email: key, password_hash: hash, name: name.trim(), role: 'user' };
-    users.set(key, user);
 
-    const token = jwt.sign({ userId: user.id, email: user.email, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
-    res.json({ token, user: { id: user.id, email: user.email, name: user.name, role: user.role } });
+    const result = await pool.query(
+      'INSERT INTO users (email, password_hash, name, role) VALUES ($1, $2, $3, $4) RETURNING *',
+      [email.toLowerCase().trim(), hash, name.trim(), 'user']
+    );
+
+    const user = result.rows[0];
+
+    const token = jwt.sign(
+      { userId: user.id, email: user.email, role: user.role },
+      JWT_SECRET,
+      { expiresIn: '7d' }
+    );
+
+    res.json({
+      token,
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role
+      }
+    });
   } catch (err) {
     console.error('Register error:', err.message);
     res.status(500).json({ error: 'Registration failed' });
   }
 });
 
-app.get('/api/auth/me', (req, res) => {
-  const decoded = authMiddleware(req);
-  if (!decoded) return res.status(401).json({ error: 'Not authenticated' });
 
-  for (const u of users.values()) {
-    if (u.id === decoded.userId) {
-      return res.json({ user: { id: u.id, email: u.email, name: u.name, role: u.role } });
-    }
-  }
-  res.status(404).json({ error: 'User not found' });
+app.get('/api/auth/me', async (req, res) => {
+  const decoded = authMiddleware(req);
+  if (!decoded)
+    return res.status(401).json({ error: 'Not authenticated' });
+
+  const result = await pool.query(
+    'SELECT id, email, name, role FROM users WHERE id = $1',
+    [decoded.userId]
+  );
+
+  if (result.rows.length === 0)
+    return res.status(404).json({ error: 'User not found' });
+
+  res.json({ user: result.rows[0] });
 });
 
-app.get('/api/admin/stats', (req, res) => {
-  const decoded = authMiddleware(req);
-  if (!decoded) return res.status(401).json({ error: 'Not authenticated' });
-  if (!['admin', 'superadmin'].includes(decoded.role)) return res.status(403).json({ error: 'Admin only' });
 
-  res.json({ totalUsers: users.size, totalEvents: events.length, activeEvents: rooms.size });
+app.get('/api/admin/stats', async (req, res) => {
+  const decoded = authMiddleware(req);
+  if (!decoded)
+    return res.status(401).json({ error: 'Not authenticated' });
+
+  if (!['admin', 'superadmin'].includes(decoded.role))
+    return res.status(403).json({ error: 'Admin only' });
+
+  const result = await pool.query('SELECT COUNT(*) FROM users');
+
+  res.json({
+    totalUsers: parseInt(result.rows[0].count),
+    totalEvents: events.length,
+    activeEvents: rooms.size
+  });
 });
+
 
 // ─── Socket.IO handlers ─────────────────────────────────────────────────────
 io.on('connection', (socket) => {
